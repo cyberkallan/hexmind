@@ -25,8 +25,26 @@ import requests
 
 from .logger import get_logger
 from .tool_base import REGISTRY, ToolRegistry
+from .verification import VerificationTracker
 
 log = get_logger("agent_loop")
+
+
+_REQUIRED_SECTIONS = ("## Verified", "## Suspected", "## Checked", "## Still Unverified")
+
+
+def _final_missing_sections(text: str) -> List[str]:
+    """Return which required section headers are missing from the final answer."""
+    low = (text or "").lower()
+    return [s for s in _REQUIRED_SECTIONS if s.lower() not in low]
+
+
+def _finalize(engine, verifier: VerificationTracker, text: str) -> str:
+    """Stamp pending findings as unverified_maxattempts in the session."""
+    from .session import current as current_session
+    s = current_session()
+    verifier.finalize(s.findings)
+    return text
 
 MAX_ITERS_DEFAULT = 10
 MAX_TOOL_OUTPUT_CHARS = 4000
@@ -88,8 +106,9 @@ class CallTracker:
 
 
 def _dispatch(registry: ToolRegistry, name: str, args: Dict[str, Any],
-              tracker: CallTracker, engine) -> Dict[str, Any]:
-    """Shared dispatcher: dedup → fill session defaults → run → enrich."""
+              tracker: CallTracker, engine,
+              verifier: "VerificationTracker" = None) -> Dict[str, Any]:
+    """Shared dispatcher: dedup → fill session defaults → run → enrich → verify."""
     from .session import current as current_session
     from .followup import enrich
     tool = registry.get(name)
@@ -108,6 +127,12 @@ def _dispatch(registry: ToolRegistry, name: str, args: Dict[str, Any],
     if tracker.record(name, args):
         _emit(engine, f"\x1b[31m⚠ dedup {name}\x1b[0m\r\n")
         return tracker.dup_nudge(name)
+
+    # This call may verify something pending from a previous call.
+    verified_ids: List[str] = []
+    if verifier is not None:
+        verified_ids = verifier.mark_verified_by_tool(name, args)
+
     _emit(engine, f"\x1b[33m⚙ {name}({_short(args)})\x1b[0m\r\n")
     result = tool.call(args)
     if isinstance(result, dict):
@@ -115,6 +140,21 @@ def _dispatch(registry: ToolRegistry, name: str, args: Dict[str, Any],
             result = enrich(name, result)
         except Exception:
             log.exception("enrich failed for %s", name)
+
+    # Register NEW medium+ findings into the verifier with suggested tools.
+    if verifier is not None and isinstance(result, dict):
+        next_steps = result.get("next_steps") or []
+        verify_with = list(dict.fromkeys(st.get("tool", "") for st in next_steps if st.get("tool")))
+        verifier.register(name, result.get("findings") or [], verify_with)
+        if verified_ids:
+            result["verified_now"] = verified_ids
+        pend = verifier.pending()
+        if pend:
+            result["pending_verifications"] = [
+                {"fid": r["fid"], "severity": r["severity"], "title": r["title"],
+                 "target": r["target"], "verify_with": r["verify_with"]}
+                for r in pend[:6]
+            ]
     return result
 
 
@@ -169,6 +209,7 @@ def _openai_loop(engine, user_message, registry, max_iters):
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json", **extra_headers}
 
     tracker = CallTracker()
+    verifier = VerificationTracker()
     sys_prompt = engine.build_system_prompt(user_message) + "\n\n" + _PLAN_PREAMBLE
     messages = [{"role": "system", "content": sys_prompt}]
     for h in engine.history[-12:]:
@@ -187,11 +228,11 @@ def _openai_loop(engine, user_message, registry, max_iters):
             }, timeout=90)
         except Exception as e:
             log.exception("http error")
-            return f"agent transport error: {e}"
+            return _finalize(engine, verifier, f"agent transport error: {e}")
 
         if r.status_code != 200:
             log.error("openai status=%s body=%s", r.status_code, r.text[:300])
-            return f"provider {r.status_code}: {r.text[:200]}"
+            return _finalize(engine, verifier, f"provider {r.status_code}: {r.text[:200]}")
 
         data = r.json()
         msg = (data.get("choices") or [{}])[0].get("message", {})
@@ -199,9 +240,22 @@ def _openai_loop(engine, user_message, registry, max_iters):
         content = msg.get("content") or ""
 
         if not tool_calls:
+            # Would-be final answer. Enforce verification before accepting.
+            pending = verifier.pending()
+            missing = _final_missing_sections(content)
+            if (pending or missing) and not verifier.forced_iter_used():
+                verifier.consume_forced_iter()
+                nudge = verifier.pending_prompt()
+                if missing:
+                    nudge += (f"\n\nFORMAT CHECK — your draft is missing these required "
+                              f"sections: {', '.join(missing)}.")
+                _emit(engine, "\r\n\x1b[31m⤷ forced verification pass\x1b[0m\r\n")
+                messages.append({"role": "assistant", "content": content})
+                messages.append({"role": "user", "content": nudge})
+                continue
             final = content.strip() or "(empty response)"
             engine.history.append({"role": "assistant", "content": final})
-            return final
+            return _finalize(engine, verifier, final)
 
         messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
         for tc in tool_calls:
@@ -211,7 +265,7 @@ def _openai_loop(engine, user_message, registry, max_iters):
                 args = json.loads(fn.get("arguments") or "{}")
             except Exception:
                 args = {}
-            result = _dispatch(registry, name, args, tracker, engine)
+            result = _dispatch(registry, name, args, tracker, engine, verifier)
             messages.append({
                 "role": "tool", "tool_call_id": tc.get("id", ""),
                 "name": name, "content": _truncate(json.dumps(result, default=str)),
@@ -219,7 +273,7 @@ def _openai_loop(engine, user_message, registry, max_iters):
 
     final = "agent halted: max iterations reached"
     engine.history.append({"role": "assistant", "content": final})
-    return final
+    return _finalize(engine, verifier, final)
 
 
 # ─── Anthropic ───────────────────────────────────────────────────────────────
@@ -230,6 +284,7 @@ def _anthropic_loop(engine, user_message, registry, max_iters):
     system = engine.build_system_prompt(user_message) + "\n\n" + _PLAN_PREAMBLE
     tools = registry.anthropic()
     tracker = CallTracker()
+    verifier = VerificationTracker()
 
     messages: List[Dict[str, Any]] = []
     for h in engine.history[-12:]:
@@ -247,14 +302,25 @@ def _anthropic_loop(engine, user_message, registry, max_iters):
         text_blocks = [getattr(b, "text", "") for b in resp.content if getattr(b, "type", "") == "text"]
 
         if not tool_uses:
-            final = "\n".join(text_blocks).strip() or "(empty response)"
-            engine.history.append({"role": "assistant", "content": final})
-            return final
+            draft = "\n".join(text_blocks).strip() or "(empty response)"
+            pending = verifier.pending()
+            missing = _final_missing_sections(draft)
+            if (pending or missing) and not verifier.forced_iter_used():
+                verifier.consume_forced_iter()
+                nudge = verifier.pending_prompt()
+                if missing:
+                    nudge += (f"\n\nFORMAT CHECK — your draft is missing: {', '.join(missing)}.")
+                _emit(engine, "\r\n\x1b[31m⤷ forced verification pass\x1b[0m\r\n")
+                messages.append({"role": "assistant", "content": resp.content})
+                messages.append({"role": "user", "content": nudge})
+                continue
+            engine.history.append({"role": "assistant", "content": draft})
+            return _finalize(engine, verifier, draft)
 
         messages.append({"role": "assistant", "content": resp.content})
         tool_results = []
         for tu in tool_uses:
-            result = _dispatch(registry, tu.name, tu.input or {}, tracker, engine)
+            result = _dispatch(registry, tu.name, tu.input or {}, tracker, engine, verifier)
             tool_results.append({
                 "type": "tool_result", "tool_use_id": tu.id,
                 "content": _truncate(json.dumps(result, default=str)),
@@ -263,7 +329,7 @@ def _anthropic_loop(engine, user_message, registry, max_iters):
 
     final = "agent halted: max iterations reached"
     engine.history.append({"role": "assistant", "content": final})
-    return final
+    return _finalize(engine, verifier, final)
 
 
 # ─── Gemini ──────────────────────────────────────────────────────────────────
@@ -274,6 +340,7 @@ def _gemini_loop(engine, user_message, registry, max_iters):
     system = engine.build_system_prompt(user_message) + "\n\n" + _PLAN_PREAMBLE
     tools = [{"function_declarations": registry.gemini()}]
     tracker = CallTracker()
+    verifier = VerificationTracker()
 
     model = genai.GenerativeModel(model_name, system_instruction=system, tools=tools)
     chat = model.start_chat(history=[])
@@ -286,14 +353,24 @@ def _gemini_loop(engine, user_message, registry, max_iters):
         parts = resp.candidates[0].content.parts if resp.candidates else []
         fcalls = [p.function_call for p in parts if getattr(p, "function_call", None) and p.function_call.name]
         if not fcalls:
-            final = (resp.text or "").strip() or "(empty response)"
-            engine.history.append({"role": "assistant", "content": final})
-            return final
+            draft = (resp.text or "").strip() or "(empty response)"
+            pending = verifier.pending()
+            missing = _final_missing_sections(draft)
+            if (pending or missing) and not verifier.forced_iter_used():
+                verifier.consume_forced_iter()
+                nudge = verifier.pending_prompt()
+                if missing:
+                    nudge += f"\n\nFORMAT CHECK — missing: {', '.join(missing)}."
+                _emit(engine, "\r\n\x1b[31m⤷ forced verification pass\x1b[0m\r\n")
+                sent = nudge
+                continue
+            engine.history.append({"role": "assistant", "content": draft})
+            return _finalize(engine, verifier, draft)
 
         fr_parts = []
         for fc in fcalls:
             args = dict(fc.args) if fc.args else {}
-            result = _dispatch(registry, fc.name, args, tracker, engine)
+            result = _dispatch(registry, fc.name, args, tracker, engine, verifier)
             fr_parts.append({"function_response": {"name": fc.name, "response": result}})
         sent = fr_parts
 
@@ -324,6 +401,7 @@ def _react_text_loop(engine, user_message, registry, max_iters):
                   + "\n\n" + _PLAN_PREAMBLE
                   + "\n\n" + engine.build_system_prompt(user_message))
     tracker = CallTracker()
+    verifier = VerificationTracker()
 
     convo = [{"role": "user", "content": user_message}]
     engine.history.append({"role": "user", "content": user_message})
@@ -334,23 +412,34 @@ def _react_text_loop(engine, user_message, registry, max_iters):
         parsed = _extract_json(reply)
         if not parsed:
             engine.history.append({"role": "assistant", "content": reply})
-            return reply
+            return _finalize(engine, verifier, reply)
 
         if "final" in parsed:
             final = str(parsed["final"])
+            pending = verifier.pending()
+            missing = _final_missing_sections(final)
+            if (pending or missing) and not verifier.forced_iter_used():
+                verifier.consume_forced_iter()
+                nudge = verifier.pending_prompt()
+                if missing:
+                    nudge += f"\n\nFORMAT CHECK — missing: {', '.join(missing)}."
+                _emit(engine, "\r\n\x1b[31m⤷ forced verification pass\x1b[0m\r\n")
+                convo.append({"role": "assistant", "content": reply})
+                convo.append({"role": "user", "content": nudge})
+                continue
             engine.history.append({"role": "assistant", "content": final})
-            return final
+            return _finalize(engine, verifier, final)
 
         name = parsed.get("tool", "")
         args = parsed.get("args", {}) or {}
-        obs = _dispatch(registry, name, args, tracker, engine)
+        obs = _dispatch(registry, name, args, tracker, engine, verifier)
 
         convo.append({"role": "assistant", "content": reply})
         convo.append({"role": "user", "content": f"Observation: {_truncate(json.dumps(obs, default=str))}"})
 
     final = "agent halted: max iterations reached"
     engine.history.append({"role": "assistant", "content": final})
-    return final
+    return _finalize(engine, verifier, final)
 
 
 def _plain_complete(engine, system_prompt: str, convo: list) -> str:

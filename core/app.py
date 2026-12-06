@@ -92,8 +92,9 @@ def show_banner():
     console.print()
     _A = bytes.fromhex('62792041726a756e2054204d').decode('utf-8')
     _G = bytes.fromhex('6769746875622e636f6d2f63796265726b616c6c616e').decode('utf-8')
-    console.print(Align.center(Text("  AI-Powered Hacker Terminal Assistant  v2.5", style="bold white")))
+    console.print(Align.center(Text("  Autonomous AI Pentesting Agent  ·  v3.0 — XD-Upgrade", style="bold white")))
     console.print(Align.center(Text(f"  {_A}  ·  {_G}", style="dim cyan")))
+    console.print(Align.center(Text("  contributed by @zidhuxd  ·  github.com/zidhuxdev/hexmind", style="bold magenta")))
     console.print(Align.center(Text(f"  {random.choice(TIPS)}", style="italic dim green")))
     console.print()
 
@@ -190,8 +191,10 @@ class HexMind:
     # ── First time setup ──────────────────────────────────────────────────────
     def _first_time_setup(self):
         console.print(Panel(
-            "[bold cyan]Welcome to HexMind v2.0![/bold cyan]\n\n"
-            "Your AI-powered terminal hacking companion.\n"
+            "[bold cyan]Welcome to HexMind v3.0 — XD-Upgrade[/bold cyan]\n\n"
+            "Autonomous AI pentesting agent with native tool-calling,\n"
+            "27 structured tools, session-aware chaining, and forced verification.\n\n"
+            "[dim magenta]contributed by @zidhuxd[/dim magenta]\n"
             "Quick setup — takes about 60 seconds.",
             title="[bold green] First Time Setup [/bold green]",
             border_style="green", padding=(1, 2)
@@ -1107,9 +1110,10 @@ class HexMind:
         _A2 = bytes.fromhex('41726a756e2054204d').decode('utf-8')
         _G2 = bytes.fromhex('6769746875622e636f6d2f63796265726b616c6c616e').decode('utf-8')
         console.print(Panel(
-            "[bold cyan]HexMind v2.5[/bold cyan] — AI-Powered Hacker Terminal Assistant\n\n"
-            f"[dim]Author  :[/dim]  {_A2}\n"
-            f"[dim]GitHub  :[/dim]  {_G2}\n\n"
+            "[bold cyan]HexMind v3.0 — XD-Upgrade[/bold cyan]  ·  Autonomous AI Pentesting Agent\n\n"
+            f"[dim]Author       :[/dim]  {_A2}\n"
+            f"[dim]GitHub       :[/dim]  {_G2}\n"
+            "[dim]Contributed  :[/dim]  [magenta]@zidhuxd[/magenta]  ·  github.com/zidhuxdev/hexmind\n\n"
             "[bold white]Features:[/bold white]\n"
             "  • Cloud AI — OpenRouter (free), Anthropic, Gemini, OpenAI, DeepSeek\n"
             "  • Local AI — Ollama (9 models, 90MB to 4GB), runs offline on CPU\n"
