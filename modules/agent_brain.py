@@ -124,16 +124,12 @@ def run_agent(objective: str, engine, console):
             console.print("  [red]Agent execution aborted by user.[/red]\n")
             break
             
-        console.print("  [dim]Executing...[/dim]")
-        try:
-            r = subprocess.run(action, shell=True, capture_output=True, text=True, timeout=120)
-            out = r.stdout.strip()
-            err = r.stderr.strip()
-            obs = f"STDOUT:\n{out}\nSTDERR:\n{err}" if out or err else "Command executed silently. (No output)"
-        except subprocess.TimeoutExpired:
-            obs = "Error: Command timed out after 120s."
-        except Exception as e:
-            obs = f"Error executing command: {e}"
+        console.print("  [dim]Executing in sandbox...[/dim]")
+        from brain.autoagent.sandbox import Sandbox
+        _sb = Sandbox(session_name="agent_brain", yolo=True)  # user already confirmed above
+        r = _sb.run(action, timeout=120)
+        out, err = r["stdout"].strip(), r["stderr"].strip()
+        obs = f"STDOUT:\n{out}\nSTDERR:\n{err}" if out or err else "Command executed silently. (No output)"
             
         console.print(f"  [dim green]Observation captured ({len(obs)} chars).[/dim green]\n")
         

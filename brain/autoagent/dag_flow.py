@@ -1,10 +1,15 @@
 """
 AutoAgent: DAG Workflow Engine
 Parallel processing engine. Builds a Directed Acyclic Graph (DAG) for tasks.
+Each node runs through the new ToolRegistry agent loop.
 """
 
 import threading
 import queue
+
+from .agent_loop import run_agent
+from .tool_base import REGISTRY
+from . import tools_builtin  # noqa: F401 — populate REGISTRY
 
 class DAGWorkflow:
     def __init__(self, engine):
@@ -40,11 +45,10 @@ class DAGWorkflow:
         
         original_mode = self.engine.mode
         self.engine.mode = "Hacker Mode"
-        if hasattr(self.engine, "_agent_react_loop"):
-            result = self.engine._agent_react_loop(prompt, max_iterations=3)
-        else:
-            result = self.engine.chat(prompt)
-        self.engine.mode = original_mode
+        try:
+            result = run_agent(self.engine, prompt, REGISTRY, max_iterations=4)
+        finally:
+            self.engine.mode = original_mode
         
         with self._lock:
             self.results[task_id] = result
@@ -124,8 +128,8 @@ Do not return anything else except the JSON array.
         if match: json_str = match.group(0)
         plan = json.loads(json_str)
     except json.JSONDecodeError:
-        c.print("  [red]Failed to parse DAG plan. Falling back to default ReAct loop.[/red]")
-        return engine._agent_react_loop(goal)
+        c.print("  [red]Failed to parse DAG plan. Falling back to direct agent run.[/red]")
+        return run_agent(engine, goal, REGISTRY, max_iterations=8)
         
     dag = DAGWorkflow(engine)
     for step in plan:

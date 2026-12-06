@@ -192,15 +192,16 @@ def translate_command(cmd: str) -> str:
 def _run(cmd: str, timeout: int=10) -> str:
     # Quick translation for Windows
     cmd = translate_command(cmd)
-
-    try:
-        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
-        out = (r.stdout or "").strip()
-        err = (r.stderr or "").strip()
-        combined = out + ("\n" + err if err and err not in out else "")
-        return combined.strip() or "(no output)"
-    except subprocess.TimeoutExpired: return "(timed out)"
-    except Exception as e: return f"(error: {e})"
+    # Route through the shared sandbox so dangerous patterns are gated and
+    # execution is logged. Offline agent commands come from a regex table over
+    # the user's NL input, so interactive confirm is appropriate.
+    from brain.autoagent.sandbox import Sandbox
+    sb = Sandbox(session_name="offline")
+    r = sb.run(cmd, timeout=timeout)
+    out = (r.get("stdout") or "").strip()
+    err = (r.get("stderr") or "").strip()
+    combined = out + ("\n" + err if err and err not in out else "")
+    return combined.strip() or "(no output)"
 
 # ── KNOWLEDGE BASE ─────────────────────────────────────────────────────────────
 KB = {

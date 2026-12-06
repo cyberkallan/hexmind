@@ -132,8 +132,12 @@ class ChatEngine:
         import subprocess
         t0 = time.perf_counter()
         
-        # Intercept for Agent Mode ReAct Framework
-        if self.mode in ("Agent Mode", "Hacker Mode") and getattr(self, "_in_agent_loop", False) is False:
+        # Intercept for Agent Mode — but only when there IS a user message.
+        # An empty string here means someone (old code path) tried to recurse
+        # into the agent loop; just pass through to the LLM in plain mode.
+        if (self.mode in ("Agent Mode", "Hacker Mode")
+                and getattr(self, "_in_agent_loop", False) is False
+                and message.strip()):
             return self._agent_react_loop(message)
         
         if message.lower().strip() == "build it yourself":
@@ -458,75 +462,23 @@ class ChatEngine:
             self.memory.record_exchange(message, response, self.mode)
             return response
 
-    def _agent_react_loop(self, message: str, max_iterations: int = 5) -> str:
-        """Autonomous execution loop using ReAct (Reason + Act)."""
-        import re
-        import subprocess
-        from rich.console import Console
-        c = Console()
-        
-        self.history.append({"role": "user", "content": message})
+    def _agent_react_loop(self, message: str, max_iterations: int = 8) -> str:
+        """Agent loop v2 — native tool-calling (OpenAI/Anthropic/Gemini) with
+        a JSON ReAct text fallback. All shell execution routes through the
+        sandboxed `shell_run` tool, not through an unchecked subprocess."""
         self._in_agent_loop = True
-        final_answer = ""
-        
         try:
-            for i in range(max_iterations):
-                c.print(f"  [dim cyan]⚡ HexMind Agent thinking (Iter {i+1}/{max_iterations})...[/dim cyan]")
-                if self.emit_callback: self.emit_callback(f"\r\n\x1b[36m⚡ HexMind Agent thinking (Iter {i+1}/{max_iterations})...\x1b[0m\r\n")
-                
-                # Fetch LLM response
-                response = self.chat("") # recursively calls chat but bypasses this wrapper
-                
-                # Print Thought process
-                thought_match = re.search(r"Thought:(.*?)(?=Action:|Final Answer:|$)", response, re.DOTALL | re.IGNORECASE)
-                if thought_match:
-                    thought = thought_match.group(1).strip()
-                    c.print(f"  [dim]🧠 Thought: {thought}[/dim]")
-                    if self.emit_callback: self.emit_callback(f"\x1b[35m🧠 Thought:\x1b[0m \x1b[2m{thought}\x1b[0m\r\n")
-                
-                # Check for Final Answer
-                final_match = re.search(r"Final Answer:(.*?)(?=$)", response, re.DOTALL | re.IGNORECASE)
-                if final_match:
-                    final_answer = "✅ **Task Complete**\n" + final_match.group(1).strip()
-                    break
-                    
-                # Check for Action
-                action_match = re.search(r"Action:(.*?)(?=Observation:|Final Answer:|$)", response, re.DOTALL | re.IGNORECASE)
-                if action_match:
-                    action_cmd = action_match.group(1).strip().strip("`").strip()
-                    # Strip bash formatting if they wrap it
-                    if action_cmd.startswith("bash\n"): action_cmd = action_cmd[5:]
-                    elif action_cmd.startswith("sh\n"): action_cmd = action_cmd[3:]
-                    
-                    c.print(f"\n  [bold yellow]⚙️ Executing Action:[/bold yellow] [dim] {action_cmd} [/dim]")
-                    if self.emit_callback: self.emit_callback(f"\x1b[33m⚙️ Executing Action:\x1b[0m \x1b[2m{action_cmd}\x1b[0m\r\n")
-                    
-                    try:
-                        cmd_res = subprocess.run(action_cmd, shell=True, capture_output=True, text=True, timeout=30)
-                        out = cmd_res.stdout.strip()
-                        err = cmd_res.stderr.strip()
-                        observation = "\n".join(filter(None, [out, err]))
-                        if not observation: observation = "Command executed with no output (exit code 0)."
-                    except subprocess.TimeoutExpired:
-                        observation = "Command timed out after 30 seconds."
-                    except Exception as e:
-                        observation = f"Command execution failed: {e}"
-                    
-                    c.print(f"  [dim]👀 Observation:[/dim] {observation[:100]}...\n")
-                    if self.emit_callback: self.emit_callback(f"\x1b[34m👀 Observation:\x1b[0m \x1b[2m{observation[:200]}...\x1b[0m\r\n")
-                    
-                    # Feed observation back as the next prompt
-                    self.history.append({"role": "user", "content": f"Observation:\n{observation}\n\nWhat is your next Thought/Action?"})
-                else:
-                    # AI didn't format correctly, return what we have
-                    final_answer = response
-                    break
-            else:
-                final_answer = "❌ **Agent Halted**: Maximum iterations reached (5 loops)."
+            # Lazy import so the ChatEngine stays importable without tools wired.
+            from brain.autoagent.tool_base import REGISTRY
+            from brain.autoagent import tools_builtin  # noqa: F401 — registers tools
+            from brain.autoagent.agent_loop import run_agent
+            return run_agent(self, message, REGISTRY, max_iterations=max_iterations)
+        except Exception as e:
+            import logging
+            logging.getLogger("hexmind.chat").exception("agent loop failed")
+            return f"agent loop error: {e}"
         finally:
             self._in_agent_loop = False
-            
-        return final_answer
 
     # ── OpenRouter ────────────────────────────────────────────────────────────
     def _chat_openrouter(self, message: str) -> str:

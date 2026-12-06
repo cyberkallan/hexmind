@@ -1,11 +1,16 @@
 """
 AutoAgent: Meta-Agent Orchestrator
 Breaks down complex goals into sub-tasks and assigns them to specialized agents.
+Runs each sub-agent against the new ToolRegistry agent loop.
 """
 
 import re
 import json
 from collections import deque
+
+from .agent_loop import run_agent
+from .tool_base import REGISTRY
+from . import tools_builtin  # noqa: F401 — populate REGISTRY
 
 class SubAgent:
     def __init__(self, name: str, role: str, chat_engine):
@@ -14,21 +19,15 @@ class SubAgent:
         self.engine = chat_engine
 
     def execute(self, task: str) -> str:
-        """Run a single sub-agent execution loop."""
-        # Temporarily inject the sub-agent's role into the system prompt context
+        """Run a single sub-agent via the new tool-calling loop."""
         original_mode = self.engine.mode
         self.engine.mode = "Agent Mode"
-        
-        # We append a stark directive so the ReAct loop knows its specific specialty
         directive = f"You are the {self.name}. Your role is: {self.role}.\nTask: {task}"
-        
-        # Ideally, we call the _agent_react_loop directly
-        if hasattr(self.engine, "_agent_react_loop"):
-            result = self.engine._agent_react_loop(directive, max_iterations=5)
-        else:
-            result = self.engine.chat(directive)
-            
-        self.engine.mode = original_mode
+        try:
+            # Run the new loop directly so nothing goes through the old shim.
+            result = run_agent(self.engine, directive, REGISTRY, max_iterations=6)
+        finally:
+            self.engine.mode = original_mode
         return result
 
 
@@ -81,8 +80,8 @@ Do not include any other text besides the JSON array.
                 plan_json_str = match.group(0)
             plan = json.loads(plan_json_str)
         except json.JSONDecodeError:
-            c.print("  [red]Failed to parse Meta-Agent plan. Falling back to default execution.[/red]")
-            return self.engine._agent_react_loop(global_goal)
+            c.print("  [red]Failed to parse Meta-Agent plan. Falling back to direct agent run.[/red]")
+            return run_agent(self.engine, global_goal, REGISTRY, max_iterations=8)
 
         c.print("  [dim]Meta-Agent generated plan:[/dim]")
         for idx, step in enumerate(plan):
