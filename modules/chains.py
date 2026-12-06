@@ -1,15 +1,16 @@
 import os
-import subprocess
 from pathlib import Path
+
+from brain.autoagent.sandbox import Sandbox
+
+_SB = Sandbox(session_name="chains", yolo=True)  # chains run known recon tools
+
 
 def run_cmd(cmd: str) -> str:
     from rich.console import Console
     Console().print(f"  [dim cyan]⚡ Running:[/dim cyan] {cmd}")
-    try:
-        r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-        return r.stdout or r.stderr
-    except Exception as e:
-        return str(e)
+    r = _SB.run(cmd, timeout=120)
+    return r["stdout"] or r["stderr"]
 
 def execute_recon_chain(domain: str, engine, console):
     """Executes an autonomous recon chain: subfinder -> httpx -> nmap -> AI Analysis"""

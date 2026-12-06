@@ -18,11 +18,19 @@ class InteractiveRunner:
             return
 
         try:
+            # Danger-pattern preflight — refuse unless HEXMIND_UNSAFE=1 is set.
+            from brain.autoagent.sandbox import is_dangerous
+            from brain.autoagent.logger import get_logger
+            log = get_logger("runner")
+            danger = is_dangerous(cmd)
+            if danger and os.environ.get("HEXMIND_UNSAFE") != "1":
+                self.emit(f"\r\n\x1b[31m[HexMind Runner] refused dangerous pattern: {danger}\x1b[0m\r\n")
+                log.warning("interactive runner refused: %s", cmd)
+                return
+
             self.emit(f"\r\n\x1b[36m[HexMind Runner] Spawning: {cmd}\x1b[0m\r\n")
-            
-            # Use appropriate shell flag for OS
-            is_windows = os.name == 'nt'
-            
+            log.info("spawn: %s (cwd=%s)", cmd, cwd)
+
             self.process = subprocess.Popen(
                 cmd,
                 shell=True,

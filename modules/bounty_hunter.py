@@ -44,18 +44,20 @@ class BountyHunterDaemon:
             self._thread.join(timeout=2)
             
     def _run_cmd(self, cmd: str) -> str:
-        """Run a shell command safely."""
-        try:
-            return subprocess.check_output(cmd, shell=True, text=True, stderr=subprocess.DEVNULL)
-        except Exception:
-            return ""
+        """Run a recon shell command via the sandbox."""
+        from brain.autoagent.sandbox import Sandbox
+        sb = Sandbox(session_name=f"bounty_{self.target.replace('*.', '')}", yolo=True)
+        r = sb.run(cmd, timeout=60)
+        return r["stdout"]
 
     def _loop(self):
+        from brain.autoagent.logger import get_logger
+        log = get_logger("bounty")
         while self._running:
             try:
                 self._run_recon_cycle()
-            except Exception as e:
-                pass
+            except Exception:
+                log.exception("bounty cycle failed")
             time.sleep(self.interval)
 
     def _run_recon_cycle(self):

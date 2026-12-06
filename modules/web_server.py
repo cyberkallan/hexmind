@@ -62,25 +62,19 @@ def start_gui(engine, port=8080):
         
     @app.route('/api/terminal', methods=['POST'])
     def api_terminal():
-        data = request.json
+        data = request.json or {}
         cmd = data.get('command')
         if not cmd:
             return jsonify({"error": "No command"}), 400
-            
-        try:
-            # Execute inline, grab stdout/stderr
-            r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30)
-            out = r.stdout
-            err = r.stderr
-            return jsonify({
-                "stdout": out,
-                "stderr": err,
-                "code": r.returncode
-            })
-        except subprocess.TimeoutExpired:
-            return jsonify({"error": "Command timed out."}), 504
-        except Exception as e:
-            return jsonify({"error": str(e)}), 500
+
+        # Everything from the web goes through the sandbox. Danger patterns
+        # are refused unconditionally here (no interactive confirm available).
+        from brain.autoagent.sandbox import Sandbox, is_dangerous
+        if is_dangerous(cmd) and os.environ.get("HEXMIND_WEB_UNSAFE") != "1":
+            return jsonify({"error": "dangerous pattern refused by sandbox"}), 403
+        sb = Sandbox(session_name="web_terminal", yolo=True)
+        r = sb.run(cmd, timeout=30)
+        return jsonify({"stdout": r["stdout"], "stderr": r["stderr"], "code": r["exit"]})
             
     # Open browser on Windows/Mac/Linux
     def open_browser():

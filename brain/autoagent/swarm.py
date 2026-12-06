@@ -10,10 +10,44 @@ import time
 import threading
 import json
 import logging
+import secrets
+from pathlib import Path
 from typing import Dict, Any
+
+from .logger import get_logger
+
+log = get_logger("swarm")
 
 # Disable noisy logging
 logging.getLogger('werkzeug').setLevel(logging.ERROR)
+
+_DEFAULT_WEAK = {"", "hexmind_swarm_secret", "changeme", "password"}
+_TOKEN_FILE = Path.home() / ".hexmind" / "swarm_token"
+
+
+def _resolve_token() -> str:
+    """Return a strong auth token. Refuses the hardcoded default.
+    Order: env > on-disk token file > fresh-generated and persisted."""
+    env = os.environ.get("HEXMIND_SWARM_TOKEN") or os.environ.get("WEB_AUTH_TOKEN", "")
+    if env and env not in _DEFAULT_WEAK and len(env) >= 16:
+        return env
+    if env:
+        log.warning("refusing weak swarm token from env; generating fresh")
+    try:
+        if _TOKEN_FILE.exists():
+            tok = _TOKEN_FILE.read_text().strip()
+            if tok and tok not in _DEFAULT_WEAK and len(tok) >= 16:
+                return tok
+    except Exception:
+        log.exception("read swarm token")
+    tok = secrets.token_hex(24)
+    try:
+        _TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _TOKEN_FILE.write_text(tok)
+        os.chmod(_TOKEN_FILE, 0o600)
+    except Exception:
+        log.exception("persist swarm token")
+    return tok
 
 class SwarmMaster:
     def __init__(self, engine, port=8888):
@@ -40,8 +74,10 @@ class SwarmMaster:
             return "Missing dependencies. Run: `pip install flask flask-socketio eventlet`"
 
         self.app = Flask(__name__)
-        self.app.config['SECRET_KEY'] = os.environ.get("WEB_AUTH_TOKEN", "hexmind_swarm_secret")
-        self.socketio = SocketIO(self.app, cors_allowed_origins="*", async_mode='threading')
+        self.app.config['SECRET_KEY'] = _resolve_token()
+        cors = os.environ.get("HEXMIND_SWARM_CORS", "").strip() or None
+        self.socketio = SocketIO(self.app, cors_allowed_origins=cors or False, async_mode='threading')
+        log.info("swarm master token ready (len=%d), cors=%s", len(self.app.config['SECRET_KEY']), cors or "disabled")
 
         @self.socketio.on('connect')
         def handle_connect():
@@ -169,18 +205,26 @@ class SwarmWorker:
             if self.engine and self.engine.emit_callback:
                 self.engine.emit_callback(f"\x1b[35m[Swarm Worker] Received {len(chunk)} items for task {task_id}\x1b[0m\r\n")
                 
-            # Execute the workloads (simulate or execute actual commands)
-            # For safety, we just simulate the formatting here but in reality it would
-            # run `subprocess.Popen` or similar for each item.
-            import subprocess
+            # Route every worker job through the sandbox, with an allowlist
+            # on the command head taken from HEXMIND_SWARM_ALLOW (comma list,
+            # default: a small safe recon set). Prevents a compromised master
+            # from running arbitrary commands on workers.
+            from .sandbox import Sandbox
+            allow = set(
+                (os.environ.get("HEXMIND_SWARM_ALLOW") or
+                 "curl,wget,nmap,httpx,nslookup,dig,whois,ping,host").split(",")
+            )
+            sb = Sandbox(session_name="swarm_worker", yolo=True)
             results = []
-            for item in chunk[:5]: # Hard limit to 5 per chunk during testing
-                cmd = cmd_template.replace("{TARGET}", item)
-                try:
-                    output = subprocess.check_output(cmd, shell=True, text=True, stderr=subprocess.DEVNULL)
-                    results.append({"item": item, "output": output[:200]}) # Truncate massive output
-                except Exception:
-                    pass
+            for item in chunk[:50]:
+                cmd = cmd_template.replace("{TARGET}", str(item))
+                head = (cmd.strip().split() or [""])[0].split("/")[-1]
+                if head not in allow:
+                    results.append({"item": item, "error": f"blocked: {head} not in allowlist"})
+                    log.warning("worker blocked cmd head=%s", head)
+                    continue
+                r = sb.run(cmd, timeout=20)
+                results.append({"item": item, "exit": r["exit"], "output": (r["stdout"] or r["stderr"])[:400]})
                     
             if self.engine and self.engine.emit_callback:
                 self.engine.emit_callback(f"\x1b[32m[Swarm Worker] Chunk {task_id} completed. Sending results to Master.\x1b[0m\r\n")
@@ -234,7 +278,7 @@ def handle_swarm_command(engine, cmd: str) -> str:
     elif action == "join":
         if len(parts) < 2: return "Usage: `swarm join http://MASTER_IP:8888`"
         url = parts[1].strip()
-        auth = os.environ.get("WEB_AUTH_TOKEN", "hexmind_swarm_secret")
+        auth = _resolve_token()
         if _SWARM_WORKER: return "Already running as a worker."
         _SWARM_WORKER = SwarmWorker(engine)
         return _SWARM_WORKER.connect(url, auth)

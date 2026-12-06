@@ -92,8 +92,9 @@ def show_banner():
     console.print()
     _A = bytes.fromhex('62792041726a756e2054204d').decode('utf-8')
     _G = bytes.fromhex('6769746875622e636f6d2f63796265726b616c6c616e').decode('utf-8')
-    console.print(Align.center(Text("  AI-Powered Hacker Terminal Assistant  v2.5", style="bold white")))
+    console.print(Align.center(Text("  Autonomous AI Pentesting Agent  ·  v3.0 — XD-Upgrade", style="bold white")))
     console.print(Align.center(Text(f"  {_A}  ·  {_G}", style="dim cyan")))
+    console.print(Align.center(Text("  contributed by @zidhuxd  ·  github.com/zidhuxdev/hexmind", style="bold magenta")))
     console.print(Align.center(Text(f"  {random.choice(TIPS)}", style="italic dim green")))
     console.print()
 
@@ -190,8 +191,10 @@ class HexMind:
     # ── First time setup ──────────────────────────────────────────────────────
     def _first_time_setup(self):
         console.print(Panel(
-            "[bold cyan]Welcome to HexMind v2.0![/bold cyan]\n\n"
-            "Your AI-powered terminal hacking companion.\n"
+            "[bold cyan]Welcome to HexMind v3.0 — XD-Upgrade[/bold cyan]\n\n"
+            "Autonomous AI pentesting agent with native tool-calling,\n"
+            "27 structured tools, session-aware chaining, and forced verification.\n\n"
+            "[dim magenta]contributed by @zidhuxd[/dim magenta]\n"
             "Quick setup — takes about 60 seconds.",
             title="[bold green] First Time Setup [/bold green]",
             border_style="green", padding=(1, 2)
@@ -459,6 +462,8 @@ class HexMind:
             else:
                 out("Brain setup only available via terminal.")
         elif cmd == "tools":
+            self._show_agent_tools(console if source == "TERM" else None, out)
+        elif cmd in ("builtins", "mini-tools"):
             try:
                 from modules.tools import ToolsMenu
                 ToolsMenu(console if source=="TERM" else None).run()
@@ -904,12 +909,19 @@ class HexMind:
     def _run_shell(self, cmd: str):
         if not cmd:
             console.print("  [dim]Usage: !<command>  e.g. !nmap -sV 192.168.1.1[/dim]\n"); return
-            
+
         from brain.offline import translate_command
+        from brain.autoagent.sandbox import Sandbox
         cmd = translate_command(cmd)
-        
+
         console.print(f"\n  [bold yellow]$ {escape(cmd)}[/bold yellow]\n")
-        os.system(cmd)
+        sb = Sandbox(session_name="shellbang")
+        r = sb.run(cmd, timeout=300)
+        if r["stdout"]:
+            console.print(r["stdout"])
+        if r["stderr"]:
+            console.print(f"[dim red]{r['stderr']}[/dim red]")
+        console.print(f"  [dim]exit={r['exit']} ({r['duration_ms']}ms)[/dim]")
         console.print()
 
     # ── Mode switch ───────────────────────────────────────────────────────────
@@ -936,10 +948,66 @@ class HexMind:
         console.print(f"\n  [bold green]Mode → {sel}[/bold green]\n")
 
     # ── Help ──────────────────────────────────────────────────────────────────
+    # ── Agent tools registry view ─────────────────────────────────────────────
+    def _show_agent_tools(self, c, out):
+        """List all tools registered in the agent ToolRegistry."""
+        try:
+            from brain.autoagent import tools_builtin  # noqa: F401 — populate
+            from brain.autoagent.tool_base import REGISTRY
+            from brain.autoagent.session import current as current_session
+        except Exception as e:
+            out(f"Tool registry not available: {e}", "red")
+            return
+
+        tools = REGISTRY.all()
+        scanners = sum(1 for t in tools if t.produces_findings)
+        dangerous = sum(1 for t in tools if t.dangerous)
+        s = current_session()
+
+        if c is None:
+            lines = [f"Agent ToolRegistry — {len(tools)} tools "
+                     f"({scanners} scanners, {dangerous} dangerous)"]
+            lines.append(f"Session {s.id}: target={s.target or '-'} findings={len(s.findings)}")
+            for t in sorted(tools, key=lambda x: (not x.dangerous, not x.produces_findings, x.name)):
+                flags = []
+                if t.dangerous:         flags.append("DANGEROUS")
+                if t.produces_findings: flags.append("SCANNER")
+                tags = (",".join(t.tags) or "-")
+                lines.append(f"  [{' '.join(flags) or '-':<18}] {t.name:<22} [{tags:<22}]  {t.description}")
+            out("\n".join(lines))
+            return
+
+        tbl = Table(
+            title=(f"[bold cyan]Agent ToolRegistry[/bold cyan]  "
+                   f"[dim]{len(tools)} tools · {scanners} scanners · {dangerous} dangerous[/dim]"),
+            box=box.ROUNDED, border_style="cyan",
+        )
+        tbl.add_column("Tool",        style="bold cyan", no_wrap=True)
+        tbl.add_column("Tags",        style="magenta",   no_wrap=True)
+        tbl.add_column("Kind",        style="bold yellow", justify="center", width=9)
+        tbl.add_column("Danger",      style="bold red",  justify="center", width=7)
+        tbl.add_column("Description", style="white")
+        for tool in sorted(tools, key=lambda x: (not x.dangerous, not x.produces_findings, x.name)):
+            kind = "SCANNER" if tool.produces_findings else ""
+            danger = "YES" if tool.dangerous else ""
+            tags = ",".join(tool.tags) or "-"
+            tbl.add_row(tool.name, tags, kind, danger, tool.description)
+        c.print(tbl)
+        c.print(
+            f"  [dim]Session [bold]{s.id}[/bold] — target: [cyan]{s.target or '(not set)'}[/cyan]  "
+            f"findings: [yellow]{len(s.findings)}[/yellow]  "
+            f"endpoints: [yellow]{len(s.endpoints)}[/yellow]  "
+            f"params: [yellow]{len(s.params)}[/yellow][/dim]\n"
+            "  [dim]SCANNER tools return findings with severity (info/low/medium/high/critical).[/dim]\n"
+            "  [dim]DANGEROUS tools require the sandbox confirm or an explicit boolean flag.[/dim]\n"
+            "  [dim]Call manually:  python -m scripts.demo_agent call <name> '<json-args>'[/dim]\n"
+        )
+
     def _show_help(self):
         cmds = [
             ("help",       "Show this menu"),
-            ("tools",      "Built-in tools (port scanner, DNS, hash, encode/decode, etc.)"),
+            ("tools",      "Show the agent ToolRegistry (all tools the LLM can call)"),
+            ("builtins",   "Legacy mini-tools menu (port scan, DNS, hash, encode/decode)"),
             ("brain",      "Setup local AI brain (Ollama + 9 models, 100% offline)"),
             ("diagnostics","Check AI response speed, memory footprint, and token stream rate"),
             ("target <dev>", "Create a structured Pentest Workspace (recon/, scans/)"),
@@ -1042,9 +1110,10 @@ class HexMind:
         _A2 = bytes.fromhex('41726a756e2054204d').decode('utf-8')
         _G2 = bytes.fromhex('6769746875622e636f6d2f63796265726b616c6c616e').decode('utf-8')
         console.print(Panel(
-            "[bold cyan]HexMind v2.5[/bold cyan] — AI-Powered Hacker Terminal Assistant\n\n"
-            f"[dim]Author  :[/dim]  {_A2}\n"
-            f"[dim]GitHub  :[/dim]  {_G2}\n\n"
+            "[bold cyan]HexMind v3.0 — XD-Upgrade[/bold cyan]  ·  Autonomous AI Pentesting Agent\n\n"
+            f"[dim]Author       :[/dim]  {_A2}\n"
+            f"[dim]GitHub       :[/dim]  {_G2}\n"
+            "[dim]Contributed  :[/dim]  [magenta]@zidhuxd[/magenta]  ·  github.com/zidhuxdev/hexmind\n\n"
             "[bold white]Features:[/bold white]\n"
             "  • Cloud AI — OpenRouter (free), Anthropic, Gemini, OpenAI, DeepSeek\n"
             "  • Local AI — Ollama (9 models, 90MB to 4GB), runs offline on CPU\n"
